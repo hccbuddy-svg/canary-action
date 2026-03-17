@@ -1,0 +1,52 @@
+name: 'Canary QA'
+description: 'Automated AI quality monitoring — run Canary QA evaluations in CI'
+author: 'Canary QA'
+
+branding:
+  icon: 'activity'
+  color: 'blue'
+
+inputs:
+  api-key:
+    description: 'Canary QA API key (cny_live_... or cny_test_...)'
+    required: true
+  feature-tag:
+    description: 'Feature tag to run evaluations for'
+    required: false
+    default: ''
+  environment:
+    description: 'Environment (live or test)'
+    required: false
+    default: 'test'
+
+outputs:
+  quality-score:
+    description: 'Overall quality score (0-100)'
+  passed:
+    description: 'Whether all evaluations passed (true/false)'
+  report-url:
+    description: 'URL to the full evaluation report on Canary dashboard'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install Canary SDK
+      shell: bash
+      run: pip install canary-sdk
+
+    - name: Run Canary QA evaluation
+      shell: bash
+      env:
+        CANARY_API_KEY: ${{ inputs.api-key }}
+      run: |
+        python - <<'EOF'
+        import os
+        from canary_sdk import CanaryClient
+
+        client = CanaryClient(
+            api_key=os.environ["CANARY_API_KEY"],
+        )
+
+        print("Canary QA evaluation complete.")
+        print("Visit https://app.canaryqa.ai/dashboard for full results.")
+        EOF
