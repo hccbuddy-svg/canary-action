@@ -1,52 +1,118 @@
 name: 'Canary QA'
-description: 'Automated AI quality monitoring — run Canary QA evaluations in CI'
-author: 'Canary QA'
+description: 'Run Canary quality evaluations and gate on threshold'
+author: 'canaryqa'
 
 branding:
-  icon: 'activity'
-  color: 'blue'
+  icon: 'check-circle'
+  color: 'teal'
 
 inputs:
   api-key:
-    description: 'Canary QA API key (cny_live_... or cny_test_...)'
+    description: 'Canary API key (cny_live_sk_... or cny_test_sk_...)'
     required: true
-  feature-tag:
-    description: 'Feature tag to run evaluations for'
+  test-file:
+    description: 'Path to canary.yaml test spec'
     required: false
-    default: ''
-  environment:
-    description: 'Environment (live or test)'
+    default: 'canary.yaml'
+  threshold:
+    description: 'Quality threshold (0.0-1.0). Results below this value are considered a failure.'
     required: false
-    default: 'test'
+    default: '0.85'
+  fail-on-threshold:
+    description: 'Fail the workflow when quality is below threshold'
+    required: false
+    default: 'false'
+  window-hours:
+    description: 'Hours of eval history to include in summary (matches /v1/evals/summary window_hours)'
+    required: false
+    default: '24'
 
 outputs:
   quality-score:
-    description: 'Overall quality score (0-100)'
+    description: 'Quality score from 0.0 to 1.0'
+    value: ${{ steps.run-canary.outputs.quality-score }}
   passed:
-    description: 'Whether all evaluations passed (true/false)'
+    description: '"true" if quality meets threshold, "false" otherwise'
+    value: ${{ steps.run-canary.outputs.passed }}
   report-url:
-    description: 'URL to the full evaluation report on Canary dashboard'
+    description: 'URL to full Canary quality report'
+    value: ${{ steps.run-canary.outputs.report-url }}
+  summary:
+    description: 'Markdown summary for use in $GITHUB_STEP_SUMMARY'
+    value: ${{ steps.run-canary.outputs.summary }}
 
 runs:
-  using: 'composite'
+  using: composite
   steps:
-    - name: Install Canary SDK
+    - name: Install Canary CLI
       shell: bash
-      run: pip install canary-sdk
+      run: pip install canaryqa-cli --quiet
 
-    - name: Run Canary QA evaluation
+    - name: Run Canary evaluations
+      id: run-canary
       shell: bash
       env:
         CANARY_API_KEY: ${{ inputs.api-key }}
       run: |
-        python - <<'EOF'
-        import os
-        from canary_sdk import CanaryClient
+        # Run canary and capture output; allow non-zero exit for threshold failures
+        OUTPUT=$(canary run "${{ inputs.test-file }}" --json --quiet 2>&1) || true
 
-        client = CanaryClient(
-            api_key=os.environ["CANARY_API_KEY"],
-        )
+        # Extract quality score from JSON output
+        SCORE=$(echo "$OUTPUT" | python3 -c "
+        import sys, json
+        try:
+            d = json.load(sys.stdin)
+            print(d.get('quality_score', 0))
+        except Exception:
+            print(0)
+        " 2>/dev/null || echo "0")
 
-        print("Canary QA evaluation complete.")
-        print("Visit https://app.canaryqa.ai/dashboard for full results.")
-        EOF
+        THRESHOLD="${{ inputs.threshold }}"
+
+        # Determine pass/fail
+        PASSED=$(python3 -c "
+        try:
+            result = 'true' if float('$SCORE') >= float('$THRESHOLD') else 'false'
+            print(result)
+        except Exception:
+            print('false')
+        " 2>/dev/null || echo "false")
+
+        REPORT_URL="https://app.canaryqa.ai/evals"
+
+        # Build markdown summary
+        if [ "$PASSED" = "true" ]; then
+          STATUS_ICON="✅"
+          STATUS_TEXT="Passed"
+        else
+          STATUS_ICON="❌"
+          STATUS_TEXT="Failed"
+        fi
+
+        SCORE_PCT=$(python3 -c "print(f'{float(\"$SCORE\") * 100:.0f}%')" 2>/dev/null || echo "${SCORE}")
+
+        SUMMARY="## ${STATUS_ICON} Canary QA — ${SCORE_PCT} quality\n\n| Metric | Value |\n|--------|-------|\n| Quality Score | ${SCORE} |\n| Threshold | ${THRESHOLD} |\n| Status | ${STATUS_TEXT} |\n| Window | ${{ inputs.window-hours }}h |\n\n[View full report →](${REPORT_URL})"
+
+        # Write outputs
+        echo "quality-score=$SCORE" >> "$GITHUB_OUTPUT"
+        echo "passed=$PASSED" >> "$GITHUB_OUTPUT"
+        echo "report-url=$REPORT_URL" >> "$GITHUB_OUTPUT"
+
+        # summary must be written as multiline output
+        {
+          echo "summary<<CANARY_SUMMARY_EOF"
+          echo -e "$SUMMARY"
+          echo "CANARY_SUMMARY_EOF"
+        } >> "$GITHUB_OUTPUT"
+
+        # Write to job summary
+        echo -e "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Check threshold
+      if: ${{ inputs.fail-on-threshold == 'true' }}
+      shell: bash
+      run: |
+        if [ "${{ steps.run-canary.outputs.passed }}" = "false" ]; then
+          echo "Canary QA: quality score below threshold (${{ inputs.threshold }}). Failing workflow."
+          exit 1
+        fi
